@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 2x2 Moss Tile Grid Symbol -->
+    <path
+        android:fillColor="#5CE0A0"
+        android:pathData="M28,28 h22 a4,4 0 0 1 4,4 v22 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-22 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#34B37B"
+        android:pathData="M58,28 h22 a4,4 0 0 1 4,4 v22 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-22 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#278C61"
+        android:pathData="M28,58 h22 a4,4 0 0 1 4,4 v22 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-22 a4,4 0 0 1 4,-4 z" />
+    <path
+        android:fillColor="#A6F7CE"
+        android:pathData="M58,58 h22 a4,4 0 0 1 4,4 v22 a4,4 0 0 1 -4,4 h-22 a4,4 0 0 1 -4,-4 v-22 a4,4 0 0 1 4,-4 z" />
+</vector>
