@@ -32,6 +32,9 @@ object MossNativeBridge {
     external fun nativeGetSystemInfo(): String
     external fun nativeListDevices(): String
     external fun nativeGetPhysicalCores(): Int
+    external fun nativeGetComputeOpCount(): Long
+    external fun nativeGetRecentLogs(): Array<String>
+    external fun nativeClearLogs()
     external fun nativeGetLastError(): String
 
     external fun nativeCreateContext(

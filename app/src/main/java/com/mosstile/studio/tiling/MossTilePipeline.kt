@@ -23,7 +23,9 @@ data class PipelineProgress(
     val activeTile: TileSpec? = null,
     val gridPlan: TileGridPlan? = null,
     val previewImage: ImageBuffer? = null,
-    val stepSeconds: Float = 0f
+    val stepSeconds: Float = 0f,
+    val currentStep: Int = 0,
+    val totalSteps: Int = 0
 )
 
 data class TwoStageResult(
@@ -61,6 +63,7 @@ class MossTilePipeline(
         val alignedW = TileGridPlanner.alignTo16(request.width)
         val alignedH = TileGridPlanner.alignTo16(request.height)
 
+        var lastFraction = 0.02f
         val baseImage = engine.generate(
             request = request.copy(
                 width = alignedW,
@@ -68,24 +71,70 @@ class MossTilePipeline(
                 initImage = null
             )
         ) { nativeEvt ->
-            val stepFrac = if (nativeEvt.total > 0) {
+            val subFrac = if (nativeEvt.total > 0) {
                 (nativeEvt.completed.toFloat() / nativeEvt.total.toFloat()).coerceIn(0f, 1f)
             } else {
                 0f
             }
-            val label = when (nativeEvt.stage.lowercase()) {
-                "loading" -> "Loading MOSS weights..."
-                "conditioning" -> "Encoding prompt with Qwen3.5..."
-                "sampling" -> "Generating base ${alignedW}×${alignedH} (step ${nativeEvt.completed}/${nativeEvt.total})"
-                "vae_decoding", "decoding" -> "Decoding image with FLUX.2 VAE..."
-                else -> "Generating base image (${nativeEvt.stage.ifBlank { "working" }})..."
+            val stageLower = nativeEvt.stage.lowercase()
+            val mappedFrac: Float
+            val label: String
+            var curStep = 0
+            var totSteps = 0
+            var stepSec = 0f
+
+            when (stageLower) {
+                "loading" -> {
+                    mappedFrac = maxOf(lastFraction, 0.02f + 0.20f * subFrac)
+                    val detailPart = nativeEvt.detail.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                    label = if (nativeEvt.total > 0) {
+                        "Loading MOSS weights · ${nativeEvt.completed}/${nativeEvt.total} tensors$detailPart"
+                    } else {
+                        "Loading MOSS weights$detailPart..."
+                    }
+                }
+                "preparing" -> {
+                    mappedFrac = maxOf(lastFraction, 0.24f)
+                    label = "Preparing graphs & encoding prompt with Qwen3.5..."
+                }
+                "conditioning" -> {
+                    mappedFrac = maxOf(lastFraction, 0.26f)
+                    label = "Encoding prompt with Qwen3.5..."
+                }
+                "sampling" -> {
+                    mappedFrac = 0.28f + 0.64f * subFrac
+                    curStep = nativeEvt.completed.toInt()
+                    totSteps = nativeEvt.total.toInt()
+                    stepSec = nativeEvt.stepSeconds
+                    label = if (nativeEvt.total > 0) {
+                        "Denoising ${alignedW}×${alignedH} · Step ${nativeEvt.completed}/${nativeEvt.total}"
+                    } else {
+                        "Denoising ${alignedW}×${alignedH}..."
+                    }
+                }
+                "vae_encode" -> {
+                    mappedFrac = maxOf(lastFraction, 0.26f)
+                    label = "Encoding latents with FLUX.2 VAE..."
+                }
+                "vae_decode", "vae_decoding", "decoding" -> {
+                    mappedFrac = 0.94f
+                    label = "Decoding final image with FLUX.2 VAE..."
+                }
+                else -> {
+                    mappedFrac = maxOf(lastFraction, 0.25f)
+                    label = "Running MOSS (${nativeEvt.stage.ifBlank { "working" }})..."
+                }
             }
+            lastFraction = mappedFrac.coerceIn(0.02f, 0.98f)
+
             onProgress(
                 PipelineProgress(
-                    phase = PipelinePhase.GENERATING_BASE,
+                    phase = if (stageLower == "loading") PipelinePhase.LOADING_MODELS else PipelinePhase.GENERATING_BASE,
                     statusText = label,
-                    fraction = 0.05f + 0.92f * stepFrac,
-                    stepSeconds = nativeEvt.stepSeconds
+                    fraction = lastFraction,
+                    stepSeconds = stepSec,
+                    currentStep = curStep,
+                    totalSteps = totSteps
                 )
             )
         }
@@ -166,17 +215,49 @@ class MossTilePipeline(
             )
 
             val refinedTile = engine.generate(tileRequest) { nativeEvt ->
-                val innerFrac = if (nativeEvt.total > 0) {
+                val subFrac = if (nativeEvt.total > 0) {
                     (nativeEvt.completed.toFloat() / nativeEvt.total.toFloat()).coerceIn(0f, 1f)
                 } else {
                     0f
                 }
-                val overallFrac = 0.05f + 0.93f * ((idx + innerFrac) / totalTiles.toFloat())
-                val detailLabel = if (nativeEvt.stage.equals("sampling", ignoreCase = true) && nativeEvt.total > 0) {
-                    "Tile ${idx + 1}/$totalTiles (${tile.width}×${tile.height}) · Step ${nativeEvt.completed}/${nativeEvt.total}"
-                } else {
-                    "Tile ${idx + 1}/$totalTiles · ${nativeEvt.stage.ifBlank { "refining" }}"
+                val stageLower = nativeEvt.stage.lowercase()
+                val innerFrac: Float
+                val detailLabel: String
+                var curStep = 0
+                var totSteps = 0
+                var stepSec = 0f
+
+                when (stageLower) {
+                    "loading" -> {
+                        innerFrac = 0.08f * subFrac
+                        val dp = nativeEvt.detail.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                        detailLabel = "Tile ${idx + 1}/$totalTiles · Loading weights$dp"
+                    }
+                    "preparing", "vae_encode" -> {
+                        innerFrac = 0.14f
+                        detailLabel = "Tile ${idx + 1}/$totalTiles · Encoding tile latents..."
+                    }
+                    "sampling" -> {
+                        innerFrac = 0.15f + 0.78f * subFrac
+                        curStep = nativeEvt.completed.toInt()
+                        totSteps = nativeEvt.total.toInt()
+                        stepSec = nativeEvt.stepSeconds
+                        detailLabel = if (nativeEvt.total > 0) {
+                            "Tile ${idx + 1}/$totalTiles (${tile.width}×${tile.height}) · Step ${nativeEvt.completed}/${nativeEvt.total}"
+                        } else {
+                            "Tile ${idx + 1}/$totalTiles · Denoising..."
+                        }
+                    }
+                    "vae_decode", "vae_decoding", "decoding" -> {
+                        innerFrac = 0.95f
+                        detailLabel = "Tile ${idx + 1}/$totalTiles · Decoding tile with VAE..."
+                    }
+                    else -> {
+                        innerFrac = 0.12f
+                        detailLabel = "Tile ${idx + 1}/$totalTiles · ${nativeEvt.stage.ifBlank { "refining" }}"
+                    }
                 }
+                val overallFrac = 0.05f + 0.93f * ((idx + innerFrac) / totalTiles.toFloat())
                 onProgress(
                     PipelineProgress(
                         phase = PipelinePhase.UPSCALING_TILES,
@@ -186,7 +267,9 @@ class MossTilePipeline(
                         totalTiles = totalTiles,
                         activeTile = tile,
                         gridPlan = plan,
-                        stepSeconds = nativeEvt.stepSeconds
+                        stepSeconds = stepSec,
+                        currentStep = curStep,
+                        totalSteps = totSteps
                     )
                 )
             }

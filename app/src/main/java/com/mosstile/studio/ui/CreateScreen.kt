@@ -6,6 +6,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -48,13 +50,19 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mosstile.studio.ui.theme.MossAmber
@@ -252,9 +260,20 @@ fun CreateScreen(
                     }
                 }
 
-                // Live Progress Section
+                // Live Second-by-Second Progress & Telemetry Section
                 if (state.isRunning) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    var showFullLog by remember { mutableStateOf(false) }
+                    val activePulse = (state.elapsedSeconds % 2L) == 0L
+                    val heartbeatColor = if (state.computeOpsPerSec > 0L) MossPrimary else MossAmber
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MossSurfaceElevated)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -263,10 +282,11 @@ fun CreateScreen(
                             Text(
                                 text = state.statusText.ifBlank { "Working..." },
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
+                                fontWeight = FontWeight.SemiBold,
                                 color = MossPrimary,
                                 modifier = Modifier.weight(1f)
                             )
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 text = "${(state.progressFraction * 100f).roundToInt()}%",
                                 fontSize = 12.sp,
@@ -274,6 +294,7 @@ fun CreateScreen(
                                 color = MossAmber
                             )
                         }
+
                         LinearProgressIndicator(
                             progress = { state.progressFraction.coerceIn(0f, 1f) },
                             modifier = Modifier
@@ -281,14 +302,94 @@ fun CreateScreen(
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(4.dp)),
                             color = MossPrimary,
-                            trackColor = MossSurfaceElevated
+                            trackColor = MossSurface
                         )
-                        if (state.stepSeconds > 0f) {
+
+                        // Second-by-second heartbeat row: elapsed clock + compute ops/s + ETA
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(heartbeatColor.copy(alpha = if (activePulse) 1f else 0.45f))
+                                )
+                                val heartbeatText = when {
+                                    state.computeOpsPerSec > 0L -> "Active · ${state.computeOpsPerSec} ops/s"
+                                    state.totalComputeOps > 0L -> "Computing (${state.totalComputeOps} ops)"
+                                    else -> "Loading / preparing..."
+                                }
+                                Text(
+                                    text = heartbeatText,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = heartbeatColor
+                                )
+                            }
+
+                            val rightStats = buildString {
+                                append(StudioViewModel.formatDuration(state.elapsedSeconds))
+                                if (state.stepSeconds > 0f) {
+                                    append(String.format(" · %.1fs/step", state.stepSeconds))
+                                }
+                                if (state.etaSeconds > 0L) {
+                                    append(" · ~${StudioViewModel.formatDuration(state.etaSeconds)} left")
+                                }
+                            }
                             Text(
-                                text = String.format("%.1f s/step", state.stepSeconds),
+                                text = rightStats,
                                 fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
                                 color = MossTextMuted
                             )
+                        }
+
+                        // Live engine log line + tap to expand last 8 lines
+                        if (state.engineLogs.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = 0.45f))
+                                    .clickable { showFullLog = !showFullLog }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "LIVE ENGINE LOG",
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MossTextMuted
+                                    )
+                                    Text(
+                                        text = if (showFullLog) "Hide" else "Show (${state.engineLogs.size})",
+                                        fontSize = 9.sp,
+                                        color = MossPrimary
+                                    )
+                                }
+                                val linesToShow = if (showFullLog) state.engineLogs.takeLast(8) else state.engineLogs.takeLast(2)
+                                linesToShow.forEach { line ->
+                                    Text(
+                                        text = line,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = Color(0xFFCDE5D8),
+                                        maxLines = if (showFullLog) 2 else 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }

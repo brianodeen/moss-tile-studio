@@ -19,6 +19,7 @@ import com.mosstile.studio.engine.EngineConfig
 import com.mosstile.studio.engine.GenerationRequest
 import com.mosstile.studio.engine.ImageBuffer
 import com.mosstile.studio.engine.MossModelPaths
+import com.mosstile.studio.engine.MossNativeBridge
 import com.mosstile.studio.engine.MossNativeEngine
 import com.mosstile.studio.engine.TileUpscaleConfig
 import com.mosstile.studio.service.GenerationForegroundService
@@ -30,10 +31,12 @@ import com.mosstile.studio.tiling.TileSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
@@ -77,6 +80,13 @@ data class StudioUiState(
     val activeTile: TileSpec? = null,
     val gridPlan: TileGridPlan? = null,
     val stepSeconds: Float = 0f,
+    val currentStep: Int = 0,
+    val totalSteps: Int = 0,
+    val elapsedSeconds: Long = 0L,
+    val computeOpsPerSec: Long = 0L,
+    val totalComputeOps: Long = 0L,
+    val etaSeconds: Long = -1L,
+    val engineLogs: List<String> = emptyList(),
 
     // Active Canvas Images
     val baseBitmap: Bitmap? = null,
@@ -121,6 +131,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
 
     private var activeJob: Job? = null
+    private var heartbeatJob: Job? = null
     private var downloadJob: Job? = null
 
     init {
@@ -201,6 +212,68 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         preserveSeedPerTile = state.preserveSeedPerTile
     )
 
+    private fun startHeartbeat(notificationTitle: String) {
+        stopHeartbeat()
+        if (MossNativeBridge.isLibraryLoaded) {
+            runCatching { MossNativeBridge.nativeClearLogs() }
+        }
+        val startedMs = System.currentTimeMillis()
+        var lastOps = if (MossNativeBridge.isLibraryLoaded) {
+            runCatching { MossNativeBridge.nativeGetComputeOpCount() }.getOrDefault(0L)
+        } else 0L
+
+        heartbeatJob = viewModelScope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(1000L)
+                val elapsed = (System.currentTimeMillis() - startedMs) / 1000L
+                val opsNow = if (MossNativeBridge.isLibraryLoaded) {
+                    runCatching { MossNativeBridge.nativeGetComputeOpCount() }.getOrDefault(lastOps)
+                } else 0L
+                val deltaOps = (opsNow - lastOps).coerceAtLeast(0L)
+                lastOps = opsNow
+
+                val logs = if (MossNativeBridge.isLibraryLoaded) {
+                    runCatching { MossNativeBridge.nativeGetRecentLogs().toList() }.getOrDefault(emptyList())
+                } else emptyList()
+
+                var notifText = ""
+                var notifPct = 0
+                _uiState.update { cur ->
+                    val eta = if (cur.stepSeconds > 0f && cur.totalSteps > 0 && cur.currentStep in 1 until cur.totalSteps) {
+                        val remSteps = cur.totalSteps - cur.currentStep
+                        val remTiles = if (cur.totalTiles > 1 && cur.currentTileIndex >= 0) {
+                            (cur.totalTiles - 1 - cur.currentTileIndex).coerceAtLeast(0)
+                        } else 0
+                        ((remSteps + remTiles * cur.totalSteps) * cur.stepSeconds).toLong()
+                    } else -1L
+
+                    val activitySuffix = when {
+                        deltaOps > 0L -> " · $deltaOps ops/s"
+                        else -> ""
+                    }
+                    notifText = "${formatDuration(elapsed)} · ${cur.statusText}$activitySuffix"
+                    notifPct = (cur.progressFraction * 100f).toInt().coerceIn(0, 100)
+
+                    cur.copy(
+                        elapsedSeconds = elapsed,
+                        computeOpsPerSec = deltaOps,
+                        totalComputeOps = opsNow,
+                        etaSeconds = eta,
+                        engineLogs = logs
+                    )
+                }
+                if (notifText.isNotBlank()) {
+                    GenerationForegroundService.updateProgress(appContext, notificationTitle, notifText, notifPct)
+                }
+            }
+        }
+    }
+
+    private fun stopHeartbeat() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+    }
+
     fun startGeneration() {
         val snapshot = _uiState.value
         if (snapshot.isRunning) return
@@ -223,6 +296,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 phase = PipelinePhase.LOADING_MODELS,
                 statusText = "Starting MOSS-Image...",
                 progressFraction = 0.01f,
+                currentStep = 0,
+                totalSteps = snapshot.baseSteps,
+                stepSeconds = 0f,
+                elapsedSeconds = 0L,
+                computeOpsPerSec = 0L,
+                totalComputeOps = 0L,
+                etaSeconds = -1L,
+                engineLogs = emptyList(),
                 upscaledBitmap = null,
                 livePreviewBitmap = null,
                 gridPlan = null,
@@ -245,6 +326,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         )
         val tileCfg = if (snapshot.autoTileUpscale) buildTileConfig(snapshot) else null
 
+        startHeartbeat("MOSS-Image Studio")
         activeJob = viewModelScope.launch(Dispatchers.Default) {
             GenerationForegroundService.updateProgress(
                 appContext, "MOSS-Image Studio", "Generating small base image...", 1
@@ -265,10 +347,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     },
                     onProgress = { p ->
-                        val pct = (p.fraction * 100f).toInt().coerceIn(0, 100)
-                        GenerationForegroundService.updateProgress(
-                            appContext, "MOSS-Image Studio", p.statusText, pct
-                        )
                         val previewBmp = p.previewImage?.toBitmap()
                         _uiState.update { cur ->
                             cur.copy(
@@ -279,7 +357,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 totalTiles = p.totalTiles,
                                 activeTile = p.activeTile,
                                 gridPlan = p.gridPlan,
-                                stepSeconds = p.stepSeconds,
+                                stepSeconds = if (p.stepSeconds > 0f) p.stepSeconds else cur.stepSeconds,
+                                currentStep = if (p.totalSteps > 0) p.currentStep else cur.currentStep,
+                                totalSteps = if (p.totalSteps > 0) p.totalSteps else cur.totalSteps,
                                 livePreviewBitmap = previewBmp ?: cur.livePreviewBitmap
                             )
                         }
@@ -310,11 +390,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         lastUpscaleElapsedMs = result.upscaleElapsedMs,
                         gridPlan = result.gridPlan,
                         activeTile = null,
+                        computeOpsPerSec = 0L,
+                        etaSeconds = -1L,
                         gallery = galleryRepository.listCreations(),
                         snackbarMessage = if (finalUpscaled != null) {
                             "Generated ${finalBase.width}×${finalBase.height} → tiled upscale ${finalUpscaled.width}×${finalUpscaled.height}"
                         } else {
-                            "Small base ready (${finalBase.width}×${finalBase.height}). Tap 'Upscale with Tiles' when ready!"
+                            "Small base ready (${finalBase.width}×${finalBase.height}). Tap 'Upsize' when ready!"
                         }
                     )
                 }
@@ -324,6 +406,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         isRunning = false,
                         statusText = "Cancelled",
                         activeTile = null,
+                        computeOpsPerSec = 0L,
+                        etaSeconds = -1L,
                         snackbarMessage = "Generation cancelled"
                     )
                 }
@@ -333,10 +417,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         isRunning = false,
                         statusText = "Error: ${e.message}",
                         activeTile = null,
+                        computeOpsPerSec = 0L,
+                        etaSeconds = -1L,
                         snackbarMessage = e.message ?: "Generation failed"
                     )
                 }
             } finally {
+                stopHeartbeat()
                 GenerationForegroundService.stop(appContext)
             }
         }
@@ -368,12 +455,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 phase = PipelinePhase.PREPARING_TILES,
                 statusText = "Preparing tile grid...",
                 progressFraction = 0.02f,
+                currentStep = 0,
+                totalSteps = tileCfg.tileSteps,
+                stepSeconds = 0f,
+                elapsedSeconds = 0L,
+                computeOpsPerSec = 0L,
+                totalComputeOps = 0L,
+                etaSeconds = -1L,
+                engineLogs = emptyList(),
                 upscaledBitmap = null,
                 livePreviewBitmap = baseBmp,
                 activeTile = null
             )
         }
 
+        startHeartbeat("MOSS Tile Upscale")
         activeJob = viewModelScope.launch(Dispatchers.Default) {
             GenerationForegroundService.updateProgress(
                 appContext, "MOSS Tile Upscale", "Starting tiled upscaling...", 2
@@ -387,10 +483,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     baseSeed = snapshot.seed,
                     tileConfig = tileCfg
                 ) { p ->
-                    val pct = (p.fraction * 100f).toInt().coerceIn(0, 100)
-                    GenerationForegroundService.updateProgress(
-                        appContext, "MOSS Tile Upscale", p.statusText, pct
-                    )
                     val previewBmp = p.previewImage?.toBitmap()
                     _uiState.update { cur ->
                         cur.copy(
@@ -401,7 +493,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             totalTiles = p.totalTiles,
                             activeTile = p.activeTile,
                             gridPlan = p.gridPlan,
-                            stepSeconds = p.stepSeconds,
+                            stepSeconds = if (p.stepSeconds > 0f) p.stepSeconds else cur.stepSeconds,
+                            currentStep = if (p.totalSteps > 0) p.currentStep else cur.currentStep,
+                            totalSteps = if (p.totalSteps > 0) p.totalSteps else cur.totalSteps,
                             livePreviewBitmap = previewBmp ?: cur.livePreviewBitmap
                         )
                     }
@@ -427,6 +521,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         lastUpscaleElapsedMs = elapsedMs,
                         gridPlan = plan,
                         activeTile = null,
+                        computeOpsPerSec = 0L,
+                        etaSeconds = -1L,
                         gallery = galleryRepository.listCreations(),
                         snackbarMessage = "Tiled upscale complete: ${upscaledBmp.width}×${upscaledBmp.height} (${plan.tiles.size} tiles)"
                     )
@@ -437,6 +533,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         isRunning = false,
                         statusText = "Tile upscale cancelled",
                         activeTile = null,
+                        computeOpsPerSec = 0L,
+                        etaSeconds = -1L,
                         snackbarMessage = "Tile upscale cancelled"
                     )
                 }
@@ -446,10 +544,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         isRunning = false,
                         statusText = "Error: ${e.message}",
                         activeTile = null,
+                        computeOpsPerSec = 0L,
+                        etaSeconds = -1L,
                         snackbarMessage = e.message ?: "Tile upscale failed"
                     )
                 }
             } finally {
+                stopHeartbeat()
                 GenerationForegroundService.stop(appContext)
             }
         }
@@ -650,5 +751,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             SizePreset("768×512 Landscape", 768, 512),
             SizePreset("640² Detailed", 640, 640)
         )
+
+        fun formatDuration(totalSeconds: Long): String {
+            val s = totalSeconds.coerceAtLeast(0L)
+            val mins = s / 60L
+            val secs = s % 60L
+            return if (mins > 0L) String.format("%d:%02d", mins, secs) else String.format("0:%02d", secs)
+        }
     }
 }

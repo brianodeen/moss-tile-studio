@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -20,6 +21,12 @@ namespace {
 JavaVM* g_jvm = nullptr;
 std::mutex g_log_mutex;
 std::string g_last_error;
+std::deque<std::string> g_recent_logs;
+constexpr size_t MAX_RECENT_LOGS = 40;
+
+std::atomic<int64_t> g_compute_ops{0};
+std::atomic<int64_t> g_ask_counter{0};
+std::atomic<bool> g_cancel_requested{false};
 
 struct ProgressBridge {
     JNIEnv* env = nullptr;
@@ -41,9 +48,52 @@ std::string jstring_to_std(JNIEnv* env, jstring jstr) {
     return out;
 }
 
-void set_last_error(const std::string& msg) {
+std::string sanitize_log_line(const char* raw) {
+    if (!raw) return {};
+    std::string out;
+    out.reserve(128);
+    bool inEscape = false;
+    for (const char* p = raw; *p; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (inEscape) {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                inEscape = false;
+            }
+            continue;
+        }
+        if (c == 0x1B) {
+            inEscape = true;
+            continue;
+        }
+        if (c == '\r' || c == '\n') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+            continue;
+        }
+        if (c >= 32 && c < 127) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+void push_recent_log(const std::string& line) {
+    if (line.empty()) return;
     std::lock_guard<std::mutex> lock(g_log_mutex);
-    g_last_error = msg;
+    if (!g_recent_logs.empty() && g_recent_logs.back() == line) return;
+    g_recent_logs.push_back(line);
+    while (g_recent_logs.size() > MAX_RECENT_LOGS) {
+        g_recent_logs.pop_front();
+    }
+}
+
+void set_last_error(const std::string& msg) {
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        g_last_error = msg;
+    }
+    push_recent_log("[ERROR] " + msg);
     LOGE("%s", msg.c_str());
 }
 
@@ -58,6 +108,26 @@ void sd_android_log_cb(enum sd_log_level_t level, const char* text, void*) {
         case SD_LOG_ERROR:   prio = ANDROID_LOG_ERROR; break;
     }
     __android_log_print(prio, "MOSS-SDCPP", "%s", text);
+
+    if (level >= SD_LOG_INFO) {
+        std::string clean = sanitize_log_line(text);
+        if (!clean.empty()) {
+            push_recent_log(clean);
+        }
+    }
+}
+
+// Low-overhead compute heartbeat + cooperative mid-step cancel hook.
+// Samples every 64th ggml graph node so CPU execution stays batched while
+// streaming real-time ops/sec activity during Qwen3.5 encoding, DiT sampling, and VAE decode.
+bool sd_heartbeat_eval_cb(struct ggml_tensor* t, bool ask, void*) {
+    if (!t) return false;
+    if (ask) {
+        const int64_t n = g_ask_counter.fetch_add(1, std::memory_order_relaxed);
+        return (n & 63) == 0;
+    }
+    g_compute_ops.fetch_add(64, std::memory_order_relaxed);
+    return !g_cancel_requested.load(std::memory_order_relaxed);
 }
 
 void sd_jni_progress_cb(const sd_generation_progress_t* progress, void* userdata) {
@@ -66,14 +136,36 @@ void sd_jni_progress_cb(const sd_generation_progress_t* progress, void* userdata
     if (!bridge->env || !bridge->listener || !bridge->on_progress_method) return;
 
     JNIEnv* env = bridge->env;
-    jstring jStage = env->NewStringUTF(progress->stage ? progress->stage : "");
-    jstring jDetail = env->NewStringUTF(progress->detail ? progress->detail : "");
+    const char* stage = progress->stage ? progress->stage : "";
+    std::string detailStr = progress->detail ? progress->detail : "";
+    float metric = 0.0f;
 
-    float stepSeconds = 0.0f;
-    if (progress->stage && std::strcmp(progress->stage, "sampling") == 0 && progress->stage_data) {
+    if (std::strcmp(stage, "sampling") == 0 && progress->stage_data) {
         const auto* sp = static_cast<const sd_sampling_progress_t*>(progress->stage_data);
-        stepSeconds = sp->step_seconds;
+        metric = sp->step_seconds;
+    } else if (std::strcmp(stage, "loading") == 0 && progress->stage_data) {
+        const auto* lp = static_cast<const sd_loading_progress_t*>(progress->stage_data);
+        metric = lp->elapsed_seconds;
+        if (lp->bytes_processed > 0) {
+            const double gb = static_cast<double>(lp->bytes_processed) / (1024.0 * 1024.0 * 1024.0);
+            char buf[64];
+            if (gb >= 0.1) {
+                std::snprintf(buf, sizeof(buf), "%.2f GB", gb);
+            } else {
+                const double mb = static_cast<double>(lp->bytes_processed) / (1024.0 * 1024.0);
+                std::snprintf(buf, sizeof(buf), "%.0f MB", mb);
+            }
+            if (detailStr.empty()) {
+                detailStr = buf;
+            } else {
+                detailStr += " · ";
+                detailStr += buf;
+            }
+        }
     }
+
+    jstring jStage = env->NewStringUTF(stage);
+    jstring jDetail = env->NewStringUTF(detailStr.c_str());
 
     env->CallVoidMethod(
         bridge->listener,
@@ -82,7 +174,7 @@ void sd_jni_progress_cb(const sd_generation_progress_t* progress, void* userdata
         jDetail,
         static_cast<jlong>(progress->completed),
         static_cast<jlong>(progress->total),
-        static_cast<jfloat>(stepSeconds)
+        static_cast<jfloat>(metric)
     );
 
     if (env->ExceptionCheck()) {
@@ -92,7 +184,6 @@ void sd_jni_progress_cb(const sd_generation_progress_t* progress, void* userdata
     env->DeleteLocalRef(jDetail);
 }
 
-// Convert Android ARGB_8888 int[] pixels into packed RGB U8 bytes ([3, W, H] tensor order).
 std::vector<uint8_t> argb_to_rgb(const jint* argb, int width, int height) {
     const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
     std::vector<uint8_t> rgb(pixelCount * 3);
@@ -105,7 +196,6 @@ std::vector<uint8_t> argb_to_rgb(const jint* argb, int width, int height) {
     return rgb;
 }
 
-// Convert packed RGB (or RGBA) U8 bytes into Android ARGB_8888 int[].
 jintArray tensor_to_argb_array(JNIEnv* env, const sd_tensor_t* tensor) {
     if (!tensor || sd_tensor_rank(tensor) < 3) return nullptr;
     const int64_t channels = sd_tensor_dim(tensor, 0);
@@ -174,6 +264,35 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeListDevices(JNIEnv* env, 
 extern "C" JNIEXPORT jint JNICALL
 Java_com_mosstile_studio_engine_MossNativeBridge_nativeGetPhysicalCores(JNIEnv*, jobject) {
     return static_cast<jint>(sd_get_num_physical_cores());
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_mosstile_studio_engine_MossNativeBridge_nativeGetComputeOpCount(JNIEnv*, jobject) {
+    return static_cast<jlong>(g_compute_ops.load(std::memory_order_relaxed));
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL
+Java_com_mosstile_studio_engine_MossNativeBridge_nativeGetRecentLogs(JNIEnv* env, jobject) {
+    std::vector<std::string> copy;
+    {
+        std::lock_guard<std::mutex> lock(g_log_mutex);
+        copy.assign(g_recent_logs.begin(), g_recent_logs.end());
+    }
+    jclass strClass = env->FindClass("java/lang/String");
+    jobjectArray arr = env->NewObjectArray(static_cast<jsize>(copy.size()), strClass, nullptr);
+    for (size_t i = 0; i < copy.size(); ++i) {
+        jstring s = env->NewStringUTF(copy[i].c_str());
+        env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
+        env->DeleteLocalRef(s);
+    }
+    env->DeleteLocalRef(strClass);
+    return arr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_mosstile_studio_engine_MossNativeBridge_nativeClearLogs(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_recent_logs.clear();
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -254,8 +373,8 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeCreateContext(
 
     auto* handle = new MossHandle();
     handle->ctx = ctx;
-    LOGI("Created MOSS-Image sd_ctx_t handle=%p (threads=%d, mmap=%d, cache=%d)",
-         handle, nThreads, enableMmap ? 1 : 0, conditioningCacheSize);
+    push_recent_log("Initialized MOSS context (threads=" + std::to_string(nThreads) +
+                    ", max_ram=" + maxRam + " GiB, mmap=" + (enableMmap ? "on" : "off") + ")");
     return reinterpret_cast<jlong>(handle);
 }
 
@@ -299,6 +418,7 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeCancel(
     jobject,
     jlong handlePtr
 ) {
+    g_cancel_requested.store(true, std::memory_order_relaxed);
     if (handlePtr == 0) return;
     auto* handle = reinterpret_cast<MossHandle*>(handlePtr);
     if (handle->ctx) {
@@ -342,8 +462,11 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeGenerateImage(
         return nullptr;
     }
 
-    // Reset any prior cancel state before starting a fresh generation/tile.
+    g_cancel_requested.store(false, std::memory_order_relaxed);
+    g_compute_ops.store(0, std::memory_order_relaxed);
+    g_ask_counter.store(0, std::memory_order_relaxed);
     sd_cancel_generation(handle->ctx, SD_CANCEL_RESET);
+    sd_set_backend_eval_callback(sd_heartbeat_eval_cb, nullptr);
 
     ProgressBridge bridge;
     if (jProgressListener) {
@@ -367,6 +490,7 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeGenerateImage(
 
     sd_img_gen_opt_t* opt = sd_img_gen_opt_create();
     if (!opt) {
+        sd_set_backend_eval_callback(nullptr, nullptr);
         set_last_error("sd_img_gen_opt_create() failed");
         return nullptr;
     }
@@ -420,6 +544,7 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeGenerateImage(
             initTensor = sd_tensor_create(SD_TENSOR_U8, 3, shape, rgb.data(), rgb.size());
             if (!initTensor) {
                 sd_opt_free(opt);
+                sd_set_backend_eval_callback(nullptr, nullptr);
                 set_last_error("Failed creating init_image tensor");
                 return nullptr;
             }
@@ -436,10 +561,11 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeGenerateImage(
     }
     sd_opt_free(opt);
     sd_ctx_set_progress_callback(handle->ctx, nullptr, nullptr, nullptr);
+    sd_set_backend_eval_callback(nullptr, nullptr);
 
     if (st != SD_STATUS_OK || !result) {
         const char* err = sd_get_last_error();
-        if (st == SD_STATUS_CANCELLED) {
+        if (st == SD_STATUS_CANCELLED || g_cancel_requested.load(std::memory_order_relaxed)) {
             set_last_error("Generation cancelled");
         } else {
             set_last_error(std::string("sd_generate_image failed (status=") +
