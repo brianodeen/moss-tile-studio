@@ -167,4 +167,11 @@ class TilePipelineTest {
             assertEquals(0.35f, calls[i].strength, 1e-4f)
         }
     }
+
+    @Test
+    fun maxRamFormatting_outputsPlainNumericGiB() {
+        assertEquals("6", com.mosstile.studio.engine.MossNativeEngine.formatMaxRamGiB(6))
+        assertEquals("2", com.mosstile.studio.engine.MossNativeEngine.formatMaxRamGiB(0))
+        assertEquals("12", com.mosstile.studio.engine.MossNativeEngine.formatMaxRamGiB(12))
+    }
 }

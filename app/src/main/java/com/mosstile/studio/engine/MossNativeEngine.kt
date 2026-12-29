@@ -35,7 +35,7 @@ class MossNativeEngine : MossInferenceEngine {
                 activeConfig = null
             }
 
-            val maxRamSpec = "${config.maxRamGb.coerceAtLeast(2)}G"
+            val maxRamSpec = formatMaxRamGiB(config.maxRamGb)
             val ptr = MossNativeBridge.nativeCreateContext(
                 diffusionPath = config.modelPaths.diffusionModelPath,
                 llmPath = config.modelPaths.textEncoderPath,
@@ -166,5 +166,6 @@ class MossNativeEngine : MossInferenceEngine {
 
     companion object {
         fun alignTo16(value: Int): Int = ((value + 8) / 16).coerceAtLeast(4) * 16
+        fun formatMaxRamGiB(maxRamGb: Int): String = maxRamGb.coerceAtLeast(2).toString()
     }
 }
