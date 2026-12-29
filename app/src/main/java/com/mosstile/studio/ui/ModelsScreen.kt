@@ -359,8 +359,14 @@ fun ModelsScreen(
                 )
 
                 ToggleRow(
+                    title = "Low-RAM Sequential Mode (Recommended)",
+                    subtitle = "Releases Qwen3.5-9B right after prompt encoding & unbatches CFG (prevents Android OOM kills)",
+                    checked = state.lowRamMode,
+                    onCheckedChange = viewModel::updateLowRamMode
+                )
+                ToggleRow(
                     title = "Memory-Mapped Weights (mmap)",
-                    subtitle = "Reduces RSS spikes when switching between Qwen3.5 9B and MOSS DiT",
+                    subtitle = "Keeps weights in reclaimable OS file cache instead of private heap",
                     checked = state.enableMmap,
                     onCheckedChange = viewModel::updateEnableMmap
                 )

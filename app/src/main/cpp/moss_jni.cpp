@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -306,6 +307,25 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeGetLastError(JNIEnv* env,
 }
 
 extern "C" JNIEXPORT jlong JNICALL
+Java_com_mosstile_studio_engine_MossNativeBridge_nativeGetProcessRssMb(JNIEnv*, jobject) {
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    jlong rssKb = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "VmRSS:", 6) == 0) {
+            long long val = 0;
+            if (std::sscanf(line + 6, "%lld", &val) == 1) {
+                rssKb = static_cast<jlong>(val);
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return rssKb >= 0 ? (rssKb / 1024) : -1;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
 Java_com_mosstile_studio_engine_MossNativeBridge_nativeCreateContext(
     JNIEnv* env,
     jobject,
@@ -318,6 +338,7 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeCreateContext(
     jstring jBackend,
     jboolean enableMmap,
     jboolean flashAttn,
+    jboolean lowRamMode,
     jint conditioningCacheSize
 ) {
     const std::string diffusionPath = jstring_to_std(env, jDiffusionPath);
@@ -347,11 +368,16 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeCreateContext(
         sd_opt_set_int(opt, "n_threads", static_cast<int64_t>(nThreads));
     }
     if (ok) {
+        const bool isLowRam = (lowRamMode == JNI_TRUE);
         sd_opt_set_bool(opt, "enable_mmap", enableMmap == JNI_TRUE);
-        sd_opt_set_bool(opt, "auto_fit", true);
+        sd_opt_set_bool(opt, "auto_fit", !isLowRam);
         sd_opt_set_bool(opt, "diffusion_flash_attn", flashAttn == JNI_TRUE);
         sd_opt_set_string(opt, "segmented_compute", "auto");
-        sd_opt_set_string(opt, "params_backend", "cpu");
+        // Low-RAM mode uses params_backend="disk" + disable_prefetch + unbatched CFG so
+        // Qwen3.5-9B is released right after encoding before MOSS 5B DiT loads (cutting peak RAM in half).
+        sd_opt_set_string(opt, "params_backend", isLowRam ? "disk" : "cpu");
+        sd_opt_set_bool(opt, "disable_prefetch", isLowRam);
+        sd_opt_set_bool(opt, "batched_cfg", !isLowRam);
         sd_opt_set_int(opt, "conditioning_cache_size",
                        static_cast<int64_t>(conditioningCacheSize > 0 ? conditioningCacheSize : 4));
     }
@@ -374,7 +400,8 @@ Java_com_mosstile_studio_engine_MossNativeBridge_nativeCreateContext(
     auto* handle = new MossHandle();
     handle->ctx = ctx;
     push_recent_log("Initialized MOSS context (threads=" + std::to_string(nThreads) +
-                    ", max_ram=" + maxRam + " GiB, mmap=" + (enableMmap ? "on" : "off") + ")");
+                    ", max_ram=" + maxRam + " GiB, low_ram=" + (lowRamMode ? "disk" : "cpu") +
+                    ", mmap=" + (enableMmap ? "on" : "off") + ")");
     return reinterpret_cast<jlong>(handle);
 }
 

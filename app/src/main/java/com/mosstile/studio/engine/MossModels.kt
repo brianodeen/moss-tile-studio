@@ -70,10 +70,11 @@ data class MossModelPaths(
 data class EngineConfig(
     val modelPaths: MossModelPaths,
     val threads: Int = 4,
-    val maxRamGb: Int = 6,
+    val maxRamGb: Int = 4,
     val backend: String = "auto",
     val enableMmap: Boolean = true,
     val flashAttention: Boolean = true,
+    val lowRamMode: Boolean = true,
     val vaeTiling: Boolean = true,
     val conditioningCacheSize: Int = 4
 )

@@ -46,6 +46,7 @@ class MossNativeEngine : MossInferenceEngine {
                 backend = config.backend,
                 enableMmap = config.enableMmap,
                 flashAttn = config.flashAttention,
+                lowRamMode = config.lowRamMode,
                 conditioningCacheSize = config.conditioningCacheSize
             )
             if (ptr == 0L) {

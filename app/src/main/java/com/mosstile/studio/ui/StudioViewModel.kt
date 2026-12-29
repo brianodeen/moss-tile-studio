@@ -14,6 +14,7 @@ import com.mosstile.studio.data.ModelArtifact
 import com.mosstile.studio.data.ModelBundlePreset
 import com.mosstile.studio.data.ModelRepository
 import com.mosstile.studio.data.ModelSlot
+import com.mosstile.studio.data.RunBreadcrumbStore
 import com.mosstile.studio.data.SavedCreation
 import com.mosstile.studio.engine.EngineConfig
 import com.mosstile.studio.engine.GenerationRequest
@@ -86,7 +87,10 @@ data class StudioUiState(
     val computeOpsPerSec: Long = 0L,
     val totalComputeOps: Long = 0L,
     val etaSeconds: Long = -1L,
+    val appRssMb: Long = -1L,
+    val phoneFreeRamMb: Long = -1L,
     val engineLogs: List<String> = emptyList(),
+    val previousCrashReport: String? = null,
 
     // Active Canvas Images
     val baseBitmap: Bitmap? = null,
@@ -99,7 +103,8 @@ data class StudioUiState(
     // Models & Engine Settings
     val modelPaths: MossModelPaths = MossModelPaths("", "", "", ""),
     val threads: Int = 4,
-    val maxRamGb: Int = 6,
+    val maxRamGb: Int = 4,
+    val lowRamMode: Boolean = true,
     val enableMmap: Boolean = true,
     val flashAttention: Boolean = true,
     val vaeTiling: Boolean = true,
@@ -124,6 +129,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private val appContext = application.applicationContext
     val modelRepository = ModelRepository(appContext)
     val galleryRepository = GalleryRepository(appContext)
+    private val breadcrumbStore = RunBreadcrumbStore(appContext)
     private val engine = MossNativeEngine()
     private val pipeline = MossTilePipeline(engine)
 
@@ -136,13 +142,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         val diag = DeviceDiagnostics.inspect(appContext)
+        val interrupted = breadcrumbStore.readInterruptedReport()
         _uiState.update {
             it.copy(
                 deviceInfo = diag,
                 threads = diag.recommendedThreads,
                 maxRamGb = diag.recommendedMaxRamGb,
                 modelPaths = modelRepository.getModelPaths(),
-                gallery = galleryRepository.listCreations()
+                gallery = galleryRepository.listCreations(),
+                previousCrashReport = interrupted
             )
         }
     }
@@ -165,9 +173,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateThreads(t: Int) = _uiState.update { it.copy(threads = t.coerceIn(1, 16)) }
     fun updateMaxRamGb(gb: Int) = _uiState.update { it.copy(maxRamGb = gb.coerceIn(2, 16)) }
+    fun updateLowRamMode(v: Boolean) = _uiState.update { it.copy(lowRamMode = v) }
     fun updateEnableMmap(v: Boolean) = _uiState.update { it.copy(enableMmap = v) }
     fun updateFlashAttention(v: Boolean) = _uiState.update { it.copy(flashAttention = v) }
     fun updateVaeTiling(v: Boolean) = _uiState.update { it.copy(vaeTiling = v) }
+    fun dismissCrashReport() {
+        breadcrumbStore.clear()
+        _uiState.update { it.copy(previousCrashReport = null) }
+    }
     fun updateLoraMultiplier(mult: Float) {
         modelRepository.setLoraMultiplier(mult)
         refreshModels()
@@ -197,6 +210,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         backend = "auto",
         enableMmap = state.enableMmap,
         flashAttention = state.flashAttention,
+        lowRamMode = state.lowRamMode,
         vaeTiling = state.vaeTiling,
         conditioningCacheSize = 4
     )
@@ -213,7 +227,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     private fun startHeartbeat(notificationTitle: String) {
-        stopHeartbeat()
+        stopHeartbeat(markClean = false)
         if (MossNativeBridge.isLibraryLoaded) {
             runCatching { MossNativeBridge.nativeClearLogs() }
         }
@@ -221,6 +235,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         var lastOps = if (MossNativeBridge.isLibraryLoaded) {
             runCatching { MossNativeBridge.nativeGetComputeOpCount() }.getOrDefault(0L)
         } else 0L
+        var peakRssMb = 0L
+
+        breadcrumbStore.writeRunningSnapshot(
+            stage = "Starting MOSS-Image...",
+            elapsedSec = 0L,
+            appRssMb = if (MossNativeBridge.isLibraryLoaded) runCatching { MossNativeBridge.nativeGetProcessRssMb() }.getOrDefault(-1L) else -1L,
+            peakRssMb = 0L,
+            freeRamMb = DeviceDiagnostics.getAvailableRamMb(appContext),
+            opsPerSec = 0L,
+            recentLogs = emptyList()
+        )
 
         heartbeatJob = viewModelScope.launch(Dispatchers.Default) {
             while (isActive) {
@@ -232,12 +257,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val deltaOps = (opsNow - lastOps).coerceAtLeast(0L)
                 lastOps = opsNow
 
+                val rssMb = if (MossNativeBridge.isLibraryLoaded) {
+                    runCatching { MossNativeBridge.nativeGetProcessRssMb() }.getOrDefault(-1L)
+                } else -1L
+                if (rssMb > peakRssMb) peakRssMb = rssMb
+                val freeMb = DeviceDiagnostics.getAvailableRamMb(appContext)
+
                 val logs = if (MossNativeBridge.isLibraryLoaded) {
                     runCatching { MossNativeBridge.nativeGetRecentLogs().toList() }.getOrDefault(emptyList())
                 } else emptyList()
 
                 var notifText = ""
                 var notifPct = 0
+                var stageSnap = ""
                 _uiState.update { cur ->
                     val eta = if (cur.stepSeconds > 0f && cur.totalSteps > 0 && cur.currentStep in 1 until cur.totalSteps) {
                         val remSteps = cur.totalSteps - cur.currentStep
@@ -247,21 +279,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         ((remSteps + remTiles * cur.totalSteps) * cur.stepSeconds).toLong()
                     } else -1L
 
-                    val activitySuffix = when {
-                        deltaOps > 0L -> " · $deltaOps ops/s"
-                        else -> ""
-                    }
-                    notifText = "${formatDuration(elapsed)} · ${cur.statusText}$activitySuffix"
+                    val activitySuffix = if (deltaOps > 0L) " · $deltaOps ops/s" else ""
+                    val ramSuffix = if (rssMb > 0L) String.format(" · %.1fGB RAM", rssMb / 1024.0) else ""
+                    notifText = "${formatDuration(elapsed)} · ${cur.statusText}$activitySuffix$ramSuffix"
                     notifPct = (cur.progressFraction * 100f).toInt().coerceIn(0, 100)
+                    stageSnap = cur.statusText
 
                     cur.copy(
                         elapsedSeconds = elapsed,
                         computeOpsPerSec = deltaOps,
                         totalComputeOps = opsNow,
                         etaSeconds = eta,
+                        appRssMb = rssMb,
+                        phoneFreeRamMb = freeMb,
                         engineLogs = logs
                     )
                 }
+                breadcrumbStore.writeRunningSnapshot(
+                    stage = stageSnap.ifBlank { "Working..." },
+                    elapsedSec = elapsed,
+                    appRssMb = rssMb,
+                    peakRssMb = peakRssMb,
+                    freeRamMb = freeMb,
+                    opsPerSec = deltaOps,
+                    recentLogs = logs
+                )
                 if (notifText.isNotBlank()) {
                     GenerationForegroundService.updateProgress(appContext, notificationTitle, notifText, notifPct)
                 }
@@ -269,9 +311,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun stopHeartbeat() {
+    private fun stopHeartbeat(markClean: Boolean = true) {
         heartbeatJob?.cancel()
         heartbeatJob = null
+        if (markClean) {
+            breadcrumbStore.markCleanExit()
+        }
     }
 
     fun startGeneration() {

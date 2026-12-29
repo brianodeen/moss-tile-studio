@@ -33,6 +33,7 @@ object MossNativeBridge {
     external fun nativeListDevices(): String
     external fun nativeGetPhysicalCores(): Int
     external fun nativeGetComputeOpCount(): Long
+    external fun nativeGetProcessRssMb(): Long
     external fun nativeGetRecentLogs(): Array<String>
     external fun nativeClearLogs()
     external fun nativeGetLastError(): String
@@ -47,6 +48,7 @@ object MossNativeBridge {
         backend: String,
         enableMmap: Boolean,
         flashAttn: Boolean,
+        lowRamMode: Boolean,
         conditioningCacheSize: Int
     ): Long
 

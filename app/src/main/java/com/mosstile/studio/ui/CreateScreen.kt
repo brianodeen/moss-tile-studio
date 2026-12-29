@@ -82,6 +82,7 @@ fun CreateScreen(
     onOpenModelsTab: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
     val pickPhotoLauncher = rememberLauncherForActivityResult(
@@ -99,6 +100,61 @@ fun CreateScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // Previous Run Interrupted (Android LMK / Crash Diagnostic Report)
+        state.previousCrashReport?.let { report ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MossError.copy(alpha = 0.14f)),
+                border = BorderStroke(1.dp, MossError.copy(alpha = 0.55f)),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Previous run closed by Android (Low Memory / Crash)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = MossError,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                clipboard.setText(androidx.compose.ui.text.AnnotatedString(report))
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
+                            Text("Copy", fontSize = 11.sp, color = MossPrimary)
+                        }
+                        TextButton(
+                            onClick = { viewModel.dismissCrashReport() },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
+                            Text("Dismiss", fontSize = 11.sp, color = MossTextMuted)
+                        }
+                    }
+                    Text(
+                        text = report,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFFFFD8D8)
+                    )
+                    Text(
+                        text = "Tip: Keep Low-RAM Sequential Mode ON (Models tab), use the Compact Q2_K/IQ2_XXS bundle on 8 GB phones, or lower Base Size to 384×384.",
+                        fontSize = 11.sp,
+                        color = MossTextMuted
+                    )
+                }
+            }
+        }
+
         // Model Readiness Banner
         if (!state.modelPaths.isComplete()) {
             Card(
@@ -348,6 +404,25 @@ fun CreateScreen(
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                                 color = MossTextMuted
+                            )
+                        }
+
+                        if (state.appRssMb > 0L || state.phoneFreeRamMb > 0L) {
+                            val ramLine = buildString {
+                                if (state.appRssMb > 0L) {
+                                    append(String.format("App RAM: %.2f GB", state.appRssMb / 1024.0))
+                                }
+                                if (state.phoneFreeRamMb > 0L) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append(String.format("Phone Free: %.2f GB", state.phoneFreeRamMb / 1024.0))
+                                }
+                                append(if (state.lowRamMode) " · Low-RAM Disk Mode" else " · Full RAM Mode")
+                            }
+                            Text(
+                                text = ramLine,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = if (state.phoneFreeRamMb in 1L..700L) MossError else MossTextMuted
                             )
                         }
 
